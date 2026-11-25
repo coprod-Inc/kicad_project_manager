@@ -130,6 +130,15 @@ to an unpriced state when their manual override is cleared.
 Manual prices, JLCPCB export exclusions, board quantity and BOM source live in
 the project's `kpm-bom.json`; keep that file with the project to carry these
 choices between machines.
+
+After pulling a KiBot CI run with `Manufacturing/JLCPCB/` outputs, click
+**Prepare JLCPCB files…**. The plugin uses the committed raw BOM and CPL,
+applies **Exclude JLC** and leaves out components with no LCSC assignment.
+It groups the BOM by value, footprint and selected part number and copies
+matching placement rows with the geometry KiBot supplied. The prepared CSVs
+and their manifest are written beside the Gerber ZIP and can be committed.
+Their filename date and short SHA identify the CI output commit. Commit the
+prepared files used for an order to retain them in Git before re-preparing.
 Overrides use a supplier part number or a value/footprint/manufacturer identity,
 so ordinary reference reannotation preserves them. Changing the part identity
 requires setting a new price. A paid-price entry is a planning price, not a count

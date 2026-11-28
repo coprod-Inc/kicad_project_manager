@@ -201,7 +201,7 @@ def _is_test_point(reference: str, value: str, footprint: str) -> bool:
                        for section in footprint.split(':')))
 
 
-def read_csv(text: str) -> list[BomPart]:
+def read_csv(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> list[BomPart]:
     """Accept KiCad CLI, JLCPCB, and ordinary grouped BOMs without rewriting them."""
     text = text.lstrip('\ufeff')
     try:
@@ -214,6 +214,8 @@ def read_csv(text: str) -> list[BomPart]:
     headers = reader.fieldnames or []
     if len(headers) != len(set(headers)):
         raise BomError('The BOM contains duplicate column names.')
+    ignored = {normalized(field) for field in ignore_supplier_fields}
+    supplier_headers = [header for header in headers if normalized(header) not in ignored]
     names = {}
     for header in headers:
         names.setdefault(normalized(header), []).append(header)
@@ -252,7 +254,7 @@ def read_csv(text: str) -> list[BomPart]:
             if quantity != len(original_refs):
                 raise BomError(f'BOM row {number} cannot exclude test points: Quantity must match the individual reference count.')
             quantity = len(refs)
-        code, warning, code_fields = detect_lcsc(row, headers)
+        code, warning, code_fields = detect_lcsc(row, supplier_headers)
         manufacturer = get(row, 'manufacturer', 'manufacturername')
         mpn = get(row, 'mpn', 'manufacturerpartnumber', 'mfrpart')
         identity = '\0'.join((manufacturer, mpn, value, footprint))

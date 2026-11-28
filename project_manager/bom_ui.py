@@ -14,7 +14,9 @@ import wx.dataview as dv
 from .bom import BomError, amount, calculate, jlc_bom_csv, load_bom, natural_key, positive_integer, sorted_indices
 from .bom_jlc import fetch_supply
 from .bom_store import CACHE_TTL, STATE_FILE, SupplyCache, load_state, save_state
+from .jlc_package import package_status, prepare
 from .preferences import data_directory
+from .yaml_fields import SetupError
 
 
 COLUMNS = (
@@ -222,6 +224,14 @@ class BomStockPanel(wx.Panel):
         self.export_button.Bind(wx.EVT_BUTTON, self._export_bom)
         actions.Add(self.export_button)
         layout.Add(actions, 0, wx.EXPAND | wx.ALL, 14)
+        manufacturing = wx.BoxSizer(wx.HORIZONTAL)
+        self.prepare_button = wx.Button(self, label='Prepare JLCPCB files…')
+        self.prepare_button.SetToolTip('Prepare the assembly BOM and CPL beside the Gerber ZIP from your latest pulled CI output commit.')
+        self.prepare_button.Bind(wx.EVT_BUTTON, self._prepare_jlcpcb)
+        manufacturing.Add(self.prepare_button, 0, wx.RIGHT, 8)
+        self.prepare_status = wx.StaticText(self, style=wx.ST_ELLIPSIZE_END)
+        manufacturing.Add(self.prepare_status, 1, wx.ALIGN_CENTER_VERTICAL)
+        layout.Add(manufacturing, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
         self.details = wx.TextCtrl(self, value='Select a component to inspect its price and stock status.',
                                    style=wx.TE_MULTILINE | wx.TE_READONLY, size=(-1, 65))
         layout.Add(self.details, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
@@ -271,6 +281,7 @@ class BomStockPanel(wx.Panel):
             else:
                 self.source = self._schematic()
         self._render()
+        self._update_package_status()
         if self.source:
             self.reload_bom()
         else:
@@ -284,6 +295,7 @@ class BomStockPanel(wx.Panel):
         return candidate if candidate.is_file() else None
 
     def on_shown(self):
+        self._update_package_status()
         if not self._closed and self.parts:
             self.refresh_supply()
 
@@ -499,6 +511,7 @@ class BomStockPanel(wx.Panel):
         self._save(dict(self.state, jlc_excluded=sorted(excluded)))
         # Rebuild from saved state, restoring the checkbox if saving failed.
         self._render()
+        self._update_package_status()
 
     def _update_buttons(self):
         selected = self._selected()
@@ -508,8 +521,19 @@ class BomStockPanel(wx.Panel):
         self.schematic_button.Enable(bool(self._schematic()) and not self._loading)
         self.refresh_button.Enable(bool(self.parts) and not self._loading and not self._refreshing)
         self.export_button.Enable(bool(self.parts) and not self._loading and not self.state_error)
+        self.prepare_button.Enable(bool(self.root) and not self.state_error)
         self.price_button.Enable(bool(selected) and not self.state_error)
         self.restore_button.Enable(bool(selected and selected.key in self.state.get('overrides', {})) and not self.state_error)
+
+    def _update_package_status(self):
+        status = ''
+        if self.root:
+            anchor = Path(self.context.project_file or self.context.board_file)
+            try:
+                status = package_status(self.root, anchor.stem, set(self.state.get('jlc_excluded', [])))
+            except (OSError, SetupError) as exc:
+                status = str(exc)
+        self.prepare_status.SetLabel(status)
 
     def _render(self):
         if self._closed:
@@ -675,6 +699,24 @@ class BomStockPanel(wx.Panel):
             self.details.ChangeValue(message + ('\nWithout LCSC: ' + ', '.join(missing) if missing else ''))
         except (OSError, ValueError) as exc:
             wx.MessageBox(str(exc), 'Export JLCPCB BOM', wx.OK | wx.ICON_ERROR, self)
+
+    def _prepare_jlcpcb(self, event=None):
+        title = 'Prepare JLCPCB files'
+        try:
+            anchor = Path(self.context.project_file or self.context.board_file)
+            state = load_state(self.root)
+            package = prepare(self.root, anchor.stem, set(state.get('jlc_excluded', [])))
+            if package.previous and package.previous != package.prepared:
+                answer = wx.MessageBox(
+                    'Replace the existing prepared JLCPCB files in this project?',
+                    title, wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self)
+                if answer != wx.YES:
+                    return
+            package.save()
+            self.prepare_status.SetLabel('Prepared BOM and CPL beside the CI Gerber ZIP.')
+            self.details.ChangeValue('\n'.join(str(package.folder / name) for name in package.prepared))
+        except (BomError, OSError, SetupError, UnicodeError) as exc:
+            wx.MessageBox(str(exc), title, wx.OK | wx.ICON_ERROR, self)
 
     def _use_schematic(self, event=None):
         source = self._schematic()

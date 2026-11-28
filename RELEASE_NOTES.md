@@ -1,3 +1,12 @@
+KiCad Project Manager v1.4.0
+
+- Prepare a matched JLCPCB BOM and CPL from the committed CI Gerber ZIP,
+  raw BOM and raw CPL produced by Coprod KiBot template 1.3.0.
+- Apply the project's Exclude JLC settings, omit uncoded rows, and retain
+  original placement coordinates, rotations and sides for the included parts.
+- Record the source revision and file checksums in a manifest, and prompt
+  before replacing a prepared package that differs.
+
 KiCad Project Manager v1.3.3
 
 - Initialize a missing REVIEWER project text variable after Project Setup or

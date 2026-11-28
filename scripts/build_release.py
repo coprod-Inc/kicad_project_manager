@@ -31,6 +31,7 @@ PAYLOAD = (
     "project_manager/instance.py",
     "project_manager/bom.py", "project_manager/bom_ui.py",
     "project_manager/bom_jlc.py", "project_manager/bom_store.py",
+    "project_manager/jlc_package.py",
     "project_manager/templates.py", "project_manager/template_ui.py", "project_manager/diff_ui.py",
     "project_manager/impedance_table.py", "project_manager/impedance_ui.py",
     "project_manager/release.py", "project_manager/release_ui.py",

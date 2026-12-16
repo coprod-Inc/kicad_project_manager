@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from project_manager.bom import BomError
+from project_manager.bom import BomError, read_csv
 from project_manager.jlc_package import DIRECTORY, filter_cpl, package_status, prepare
 
 
@@ -56,6 +56,22 @@ class JlcPackageTests(unittest.TestCase):
             self.assertIn('match the current', package_status(root, 'board'))
             self.assertIn('exclusions changed', package_status(root, 'board', set()))
             self.assertEqual(prepare(root, 'board', {'jlc:C102'}).prepared, package.prepared)
+
+            parts = read_csv(BOM, ignore_supplier_fields=('Part',))
+            self.assertEqual(package.variant_difference(parts, {'jlc:C102'}), '')
+            different = read_csv('Refs,LCSC\nR1,C123\nR3,C102\nU1,\n')
+            diff = package.variant_difference(different, set())
+            self.assertIn('Only in CI (1)  R2', diff)
+            self.assertIn('Only in variant (1)  R3', diff)
+            self.assertIn('Different LCSC part (1)  R1', diff)
+            for name, data in package.prepared.items():
+                path = folder / name
+                path.write_bytes(data + b'edited')
+                self.assertIn('stale', package_status(root, 'board'))
+                path.unlink()
+                self.assertIn('stale', package_status(root, 'board'))
+                path.write_bytes(data)
+                self.assertIn('match the current', package_status(root, 'board'))
 
             raw_cpl = folder / (prefix + 'cpl.csv')
             raw_cpl.write_text(CPL.replace('15.0000', '16.0000'), encoding='utf-8')

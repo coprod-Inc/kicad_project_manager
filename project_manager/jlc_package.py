@@ -11,7 +11,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .bom import BomError, jlc_bom_csv, read_csv
+from .bom import BomError, BomPart, jlc_bom_csv, natural_key, read_csv
 from .setup import project_path
 
 
@@ -106,6 +106,24 @@ class Package:
     previous: dict[str, bytes]
     prepared: dict[str, bytes]
 
+    def variant_difference(self, parts: list[BomPart], excluded: set[str]) -> str:
+        """Compare coded placements using the same exclusions as package preparation."""
+        bom = next(data for name, data in self.prepared.items() if name.endswith('-bom.csv'))
+        rows = csv.DictReader(io.StringIO(bom.decode('utf-8-sig')))
+        ci = {ref.strip().upper(): row['LCSC Part #'] for row in rows
+              for ref in row['Designator'].split(',')}
+        selected = {ref.upper(): part.code for part in parts if part.key not in excluded and part.code
+                    for ref in part.references}
+        differences = []
+        for label, refs in (
+                ('Only in CI', ci.keys() - selected.keys()),
+                ('Only in variant', selected.keys() - ci.keys()),
+                ('Different LCSC part', {ref for ref in ci.keys() & selected.keys() if ci[ref] != selected[ref]})):
+            if refs:
+                examples = ', '.join(sorted(refs, key=natural_key)[:6])
+                differences.append(f'{label} ({len(refs)})  {examples}' + (' …' if len(refs) > 6 else ''))
+        return '\n'.join(differences)
+
     def save(self) -> None:
         paths = input_paths(self.folder, self.stem)
         if self.paths != paths or self.inputs != read_files(self.root, paths) or self.previous != read_files(
@@ -163,19 +181,24 @@ def prepare(root: Path, stem: str, excluded_keys: set[str]) -> Package:
 
 def package_status(root: Path, stem: str, excluded_keys: set[str] | None = None) -> str:
     folder = project_path(root, DIRECTORY)
-    manifests = matching_files(folder, stem, 'prepared', ('manifest.json',))
-    if not manifests:
+    files = matching_files(folder, stem, 'prepared', PREPARED_SUFFIXES)
+    if not files:
         return ''
-    if len(manifests) == 1:
+    manifests = [name for name in files if name.endswith('-manifest.json')]
+    if len(manifests) == 1 and len(files) == 3:
         try:
             paths = input_paths(folder, stem)
             current = {paths[key].name: hashlib.sha256(contents).hexdigest()
                        for key, contents in read_files(root, paths).items()}
-            manifest = json.loads(next(iter(read_files(root, manifests).values())))
-            if current == manifest['inputs']:
+            prepared = read_files(root, files)
+            manifest = json.loads(prepared.pop(manifests[0]))
+            prefix = manifests[0].removesuffix('manifest.json')
+            outputs = {name: hashlib.sha256(data).hexdigest() for name, data in prepared.items()}
+            if (current == manifest['inputs'] and set(outputs) == {prefix + 'bom.csv', prefix + 'cpl.csv'}
+                    and outputs == manifest['outputs']):
                 if excluded_keys is not None and excluded_keys != set(manifest.get('jlc_excluded', [])):
                     return 'JLCPCB exclusions changed. Prepare the files again.'
                 return 'Prepared files match the current CI output revision.'
         except (BomError, OSError, ValueError, KeyError, TypeError):
             pass
-    return 'Prepared JLCPCB files are stale. Prepare them again for the current CI outputs.'
+    return 'Prepared JLCPCB files are stale or incomplete. Prepare them again.'

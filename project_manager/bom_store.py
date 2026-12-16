@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from .bom import BomError, PriceTier, Supply, amount, part_number, positive_integer
+from .bom import BomError, PriceTier, Supply, amount, on_hand_quantity, part_number, positive_integer
 
 
 STATE_FILE = 'kpm-bom.json'
@@ -37,6 +37,8 @@ def load_state(root: Path) -> dict:
         positive_integer(state.get('boards', 1))
         if not isinstance(state.get('source', ''), str) or not isinstance(state.get('overrides', {}), dict):
             raise ValueError('Invalid BOM settings.')
+        if not isinstance(state.get('assembly_variant', ''), str):
+            raise ValueError('Invalid assembly variant.')
         excluded = state.get('jlc_excluded', [])
         if (not isinstance(excluded, list)
                 or any(not isinstance(key, str) or not key for key in excluded)
@@ -47,6 +49,8 @@ def load_state(root: Path) -> dict:
                 raise ValueError('Invalid manual USD price.')
             amount(value['paid'])
             positive_integer(value['quantity'])
+            if 'on_hand' in value:
+                on_hand_quantity(value['on_hand'])
             if not isinstance(value.get('seller', ''), str):
                 raise ValueError('Invalid seller.')
         return state

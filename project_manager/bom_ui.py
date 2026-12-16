@@ -5,13 +5,15 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 
 import wx
 import wx.dataview as dv
 
-from .bom import BomError, amount, calculate, jlc_bom_csv, load_bom, natural_key, positive_integer, sorted_indices
+from .bom import (BomError, amount, calculate, jlc_bom_csv, load_population, natural_key,
+                  on_hand_quantity, positive_integer, schematic_variants, sorted_indices)
 from .bom_jlc import fetch_supply
 from .bom_store import CACHE_TTL, STATE_FILE, SupplyCache, load_state, save_state
 from .jlc_package import package_status, prepare
@@ -76,6 +78,7 @@ class PriceDialog(wx.Dialog):
         for key, title, value in (
                 ('paid', 'Total paid (USD)', current.get('paid', '')),
                 ('quantity', 'Pieces purchased', str(current.get('quantity', 1))),
+                ('on_hand', 'On hand (optional)', str(current.get('on_hand', ''))),
                 ('seller', 'Seller / note', current.get('seller', ''))):
             grid.Add(wx.StaticText(self, label=title), 0, wx.ALIGN_CENTER_VERTICAL)
             field = wx.TextCtrl(self, value=value, size=(280, -1))
@@ -85,7 +88,7 @@ class PriceDialog(wx.Dialog):
         layout.Add(grid, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 14)
         self.preview = wx.StaticText(self, label='')
         layout.Add(self.preview, 0, wx.ALL, 14)
-        note = wx.StaticText(self, label='This saves a unit price, not an inventory balance.\nJLCPCB stock checks continue for assigned parts.')
+        note = wx.StaticText(self, label='Leave On hand blank to apply the paid rate to all units.\nEnter a count to price only the balance at JLCPCB.\nEstimates never deduct stock.')
         layout.Add(note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
         actions = wx.BoxSizer(wx.HORIZONTAL)
         self.restore_button = wx.Button(self, label='Use JLCPCB price' if part.code else 'Clear paid price')
@@ -102,10 +105,14 @@ class PriceDialog(wx.Dialog):
         self.CentreOnParent()
 
     def record(self):
-        return {'paid': str(amount(self.fields['paid'].GetValue())),
-                'quantity': positive_integer(self.fields['quantity'].GetValue()),
-                'seller': self.fields['seller'].GetValue().strip(), 'currency': 'USD',
-                'saved_at': datetime.now(timezone.utc).isoformat()}
+        count = self.fields['on_hand'].GetValue().strip()
+        record = {'paid': str(amount(self.fields['paid'].GetValue())),
+                  'quantity': positive_integer(self.fields['quantity'].GetValue()),
+                  'seller': self.fields['seller'].GetValue().strip(), 'currency': 'USD',
+                  'saved_at': datetime.now(timezone.utc).isoformat()}
+        if count:
+            record['on_hand'] = on_hand_quantity(count)
+        return record
 
     def _preview(self, event=None):
         if self.current and not self.fields['paid'].GetValue().strip():
@@ -136,7 +143,7 @@ class BomStockPanel(wx.Panel):
         self.context = None
         self.root = None
         self.source = None
-        self.parts = []
+        self.population = None
         self.supplies = {}
         self.errors = {}
         self.stock_changes = {}
@@ -175,7 +182,18 @@ class BomStockPanel(wx.Panel):
         controls.Add(self.auto, 0, wx.ALIGN_CENTER_VERTICAL)
         layout.Add(controls, 0, wx.EXPAND | wx.ALL, 14)
         self.source_label = wx.StaticText(self, label='Open a saved project to load its BOM.', style=wx.ST_ELLIPSIZE_MIDDLE)
-        layout.Add(self.source_label, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+        source_row = wx.BoxSizer(wx.HORIZONTAL)
+        source_row.Add(wx.StaticText(self, label='Assembly variant'), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.variant = wx.Choice(self, choices=['KiCad default'], size=(192, -1))
+        self.variant.SetSelection(0)
+        self.variant.SetName('Assembly variant')
+        self.variant.SetToolTip('Load a saved schematic variant for pricing and per-board BOM export. CI files use their own assembly data.')
+        self.variant.Bind(wx.EVT_CHOICE, self._variant_changed)
+        self._variant_names = ['']
+        self._active_variant = ''
+        source_row.Add(self.variant, 0, wx.RIGHT, 14)
+        source_row.Add(self.source_label, 1, wx.ALIGN_CENTER_VERTICAL)
+        layout.Add(source_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
         totals = wx.BoxSizer(wx.HORIZONTAL)
         self.total = wx.StaticText(self, label='BOM total —')
         self.total.SetToolTip('Cost of the components required for the selected board quantity. MOQ selects the unit-price tier; unused purchased components are excluded from this total.')
@@ -184,6 +202,11 @@ class BomStockPanel(wx.Panel):
         font.SetWeight(wx.FONTWEIGHT_BOLD)
         self.total.SetFont(font)
         totals.Add(self.total, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.component_count = wx.StaticText(self, label='Components / board —')
+        self.component_count.SetToolTip(
+            'Quantities for one board, including manually assembled parts. Test points and BOM exclusions '
+            'are omitted. A CSV without a DNP column cannot show the total including DNP.')
+        totals.Add(self.component_count, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, 20)
         self.per_board = wx.StaticText(self, label='Per board —')
         totals.Add(self.per_board, 0, wx.ALIGN_CENTER_VERTICAL)
         layout.Add(totals, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
@@ -202,7 +225,7 @@ class BomStockPanel(wx.Panel):
                 toggle.SetWidth(width)
             else:
                 self.table.AppendTextColumn(label, column, width=width)
-        self.table.SetToolTip('Tick Exclude JLC to omit that item from the JLCPCB assembly export. Click any column header to sort; click it again to reverse the order. USD total = USD / pc × required components. Needed / buy also shows the supplier MOQ.')
+        self.table.SetToolTip('Tick Exclude JLC to omit that item from the JLCPCB assembly export. Click any column header to sort; click it again to reverse the order. USD / pc blends paid stock and new parts. Needed / buy shows the remaining purchase including minimums.')
         self.table.Bind(dv.EVT_DATAVIEW_ITEM_VALUE_CHANGED, self._exclusion_changed)
         self.table.Bind(dv.EVT_DATAVIEW_COLUMN_HEADER_CLICK, self._sort_by_column)
         self.table.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._selection_changed)
@@ -243,6 +266,10 @@ class BomStockPanel(wx.Panel):
         self.Bind(wx.EVT_TIMER, self._quantity_changed, self._quantity_timer)
         self._update_buttons()
 
+    @property
+    def parts(self):
+        return self.population.parts if self.population is not None else []
+
     def close(self):
         self._closed = True
         self._generation += 1
@@ -256,12 +283,16 @@ class BomStockPanel(wx.Panel):
 
     def set_context(self, context):
         self.context = context
+        self._variant_names = ['']
+        self._active_variant = ''
+        self.variant.SetItems(['KiCad default'])
+        self.variant.SetSelection(0)
         self._generation += 1
         self._cancel.set()
         self._cancel = threading.Event()
         self._loading = self._refreshing = False
         self._last_refresh_started = 0.0
-        self.parts, self.supplies, self.errors, self.stock_changes = [], {}, {}, {}
+        self.population, self.supplies, self.errors, self.stock_changes = None, {}, {}, {}
         self.root = Path(context.project_file or context.board_file).parent if context else None
         self.source = None
         self.state_error = ''
@@ -327,6 +358,38 @@ class BomStockPanel(wx.Panel):
         state = dict(self.state, source=source)
         return self._save(state)
 
+    def _variant_changed(self, event):
+        index = self.variant.GetSelection()
+        if index == wx.NOT_FOUND or self._loading or self._closed:
+            return
+        selected = self._variant_names[index]
+        if selected == self._active_variant and self._active_variant == self.state.get('assembly_variant', ''):
+            return
+        if self._save(dict(self.state, assembly_variant=selected)):
+            self.reload_bom()
+        else:
+            previous = self.state.get('assembly_variant', '')
+            self.variant.SetSelection(self._variant_names.index(previous)
+                                      if previous in self._variant_names else wx.NOT_FOUND)
+
+    def _set_variant_choices(self, source):
+        schematic = source.suffix.lower() == '.kicad_sch'
+        self._active_variant = ''
+        self._variant_names = ['']
+        self.variant.SetItems(['KiCad default' if schematic else 'Imported CSV'])
+        self.variant.SetSelection(0)
+        if schematic:
+            choices = schematic_variants(source)
+            self._variant_names.extend(choices)
+            self.variant.AppendItems(choices)
+            selected = self.state.get('assembly_variant', '')
+            if selected not in self._variant_names:
+                self.variant.SetSelection(wx.NOT_FOUND)
+                raise BomError(f'Assembly variant "{selected}" was removed. Choose a new variant or KiCad default.')
+            self.variant.SetSelection(self._variant_names.index(selected))
+            self._active_variant = selected
+        self._update_package_status()
+
     def reload_bom(self):
         if self._closed or not self.source:
             return
@@ -335,30 +398,37 @@ class BomStockPanel(wx.Panel):
         self._cancel.set()
         self._cancel = threading.Event()
         self._loading, self._refreshing = True, False
-        self.parts, self.supplies, self.errors, self.stock_changes = [], {}, {}, {}
+        self.population, self.supplies, self.errors, self.stock_changes = None, {}, {}, {}
         source = self.source
+        self.details.ChangeValue('Select a component to inspect its price and stock status.')
+        try:
+            self._set_variant_choices(source)
+        except BomError as exc:
+            self._loaded(generation, None, {}, str(exc))
+            return
+        variant = self._active_variant
         self._render()
         self._message('Reading saved BOM…')
 
         def worker():
             try:
-                parts = load_bom(source)
-                supplies = {code: supply for code in {p.code for p in parts if p.code}
+                population = load_population(source, variant)
+                supplies = {code: supply for code in {p.code for p in population.parts if p.code}
                             if (supply := self.cache.read(code)) is not None}
                 error = ''
             except (OSError, ValueError, UnicodeError) as exc:
-                parts, supplies, error = [], {}, str(exc)
+                population, supplies, error = None, {}, str(exc)
             except Exception:
-                parts, supplies, error = [], {}, 'Could not load this BOM. Try importing a CSV.'
-            self._post(self._loaded, generation, parts, supplies, error)
+                population, supplies, error = None, {}, 'Could not load this BOM. Try importing a CSV.'
+            self._post(self._loaded, generation, population, supplies, error)
 
         threading.Thread(target=worker, daemon=True, name='bom-import').start()
 
-    def _loaded(self, generation, parts, supplies, error):
+    def _loaded(self, generation, population, supplies, error):
         if self._closed or generation != self._generation:
             return
         self._loading = False
-        self.parts, self.supplies = parts, supplies
+        self.population, self.supplies = population, supplies
         self._render()
         if error:
             self._message(error)
@@ -516,12 +586,14 @@ class BomStockPanel(wx.Panel):
     def _update_buttons(self):
         selected = self._selected()
         self.boards.Enable(bool(self.root))
+        self.variant.Enable(bool(self.root and self.source) and not self._loading and not self.state_error
+                            and (len(self._variant_names) > 1 or self.variant.GetSelection() == wx.NOT_FOUND))
         self.reload_button.Enable(bool(self.source) and not self._loading)
         self.import_button.Enable(bool(self.root) and not self._loading)
         self.schematic_button.Enable(bool(self._schematic()) and not self._loading)
         self.refresh_button.Enable(bool(self.parts) and not self._loading and not self._refreshing)
         self.export_button.Enable(bool(self.parts) and not self._loading and not self.state_error)
-        self.prepare_button.Enable(bool(self.root) and not self.state_error)
+        self.prepare_button.Enable(bool(self.root) and not self.state_error and not self._loading)
         self.price_button.Enable(bool(selected) and not self.state_error)
         self.restore_button.Enable(bool(selected and selected.key in self.state.get('overrides', {})) and not self.state_error)
 
@@ -533,6 +605,8 @@ class BomStockPanel(wx.Panel):
                 status = package_status(self.root, anchor.stem, set(self.state.get('jlc_excluded', [])))
             except (OSError, SetupError) as exc:
                 status = str(exc)
+        if self._active_variant:
+            status = 'Uses committed CI files regardless of the pricing variant. ' + status
         self.prepare_status.SetLabel(status)
 
     def _render(self):
@@ -549,6 +623,12 @@ class BomStockPanel(wx.Panel):
         suffix = f' · incomplete ({missing} unpriced)' if missing else ''
         self.total.SetLabel(f'{"Known subtotal" if missing else "BOM total"}  USD {money(total, 2)}' if lines else 'BOM total —')
         self.per_board.SetLabel((f'USD {money(total / self.boards.GetValue(), 2)} / board' + (' · partial' if missing else '')) if lines else 'Per board —')
+        counts = 'Components / board —'
+        if self.population is not None:
+            all_parts = self.population.including_dnp
+            including = f'{all_parts:,}' if all_parts is not None else '—'
+            counts = f'Per board   {self.population.assembled:,} assembled  ·  {including} incl. DNP'
+        self.component_count.SetLabel(counts)
         shortage = sum(line.stock is not None and line.stock < line.purchase for line in lines if line.part.code)
         stale = sum(time.time() - supply.fetched_at >= CACHE_TTL for supply in self.supplies.values())
         uncoded = sum(not part.code for part in self.parts)
@@ -566,12 +646,14 @@ class BomStockPanel(wx.Panel):
                 notes.append('Excluded from JLCPCB export')
             if line.total is None:
                 notes.append('Price unavailable')
-            if line.purchase > line.required:
+            if line.held:
+                notes.append(f'{line.held:,} from inventory')
+            if line.purchase > line.required - line.held:
                 notes.append(f'MOQ {line.purchase:,}; total uses {line.required:,} required')
             if part.code:
-                if line.stock is None:
+                if line.stock is None and line.purchase:
                     notes.append('Stock unknown')
-                elif line.stock < line.purchase:
+                elif line.stock is not None and line.stock < line.purchase:
                     notes.append(f'Short by {line.purchase - line.stock:,}')
             else:
                 notes.append('Stock not tracked')
@@ -679,8 +761,9 @@ class BomStockPanel(wx.Panel):
             excluded = set(self.state.get('jlc_excluded', []))
             contents = jlc_bom_csv(self.parts, excluded)
             anchor = Path(self.context.project_file or self.context.board_file)
+            suffix = '-' + re.sub(r'[^\w.-]+', '_', self._active_variant) if self._active_variant else ''
             with wx.FileDialog(self, 'Export JLCPCB assembly BOM', defaultDir=str(self.root),
-                               defaultFile=anchor.stem + '-jlcpcb-bom.csv',
+                               defaultFile=anchor.stem + suffix + '-jlcpcb-bom.csv',
                                wildcard='BOM CSV (*.csv)|*.csv',
                                style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT) as dialog:
                 if dialog.ShowModal() != wx.ID_OK:
@@ -705,16 +788,28 @@ class BomStockPanel(wx.Panel):
         try:
             anchor = Path(self.context.project_file or self.context.board_file)
             state = load_state(self.root)
-            package = prepare(self.root, anchor.stem, set(state.get('jlc_excluded', [])))
-            if package.previous and package.previous != package.prepared:
-                answer = wx.MessageBox(
-                    'Replace the existing prepared JLCPCB files in this project?',
-                    title, wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self)
+            excluded = set(state.get('jlc_excluded', []))
+            package = prepare(self.root, anchor.stem, excluded)
+            warning = ''
+            if self._active_variant:
+                if self.population is None:
+                    warning = 'The selected variant could not be loaded for comparison.'
+                else:
+                    difference = package.variant_difference(self.parts, excluded)
+                    if difference:
+                        warning = f'CI assembly differs from {self._active_variant}.\n\n{difference}'
+            replace = package.previous and package.previous != package.prepared
+            if warning or replace:
+                question = ('Replace the existing prepared JLCPCB files with the CI assembly?'
+                            if replace else 'Prepare the CI assembly anyway?')
+                prompt = f'{warning}\n\n{question}' if warning else question
+                answer = wx.MessageBox(prompt, title, wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self)
                 if answer != wx.YES:
                     return
             package.save()
-            self.prepare_status.SetLabel('Prepared BOM and CPL beside the CI Gerber ZIP.')
-            self.details.ChangeValue('\n'.join(str(package.folder / name) for name in package.prepared))
+            self.prepare_status.SetLabel(warning.split('\n')[0] or 'Prepared BOM and CPL beside the CI Gerber ZIP.')
+            paths = '\n'.join(str(package.folder / name) for name in package.prepared)
+            self.details.ChangeValue(f'{warning}\n{paths}' if warning else paths)
         except (BomError, OSError, SetupError, UnicodeError) as exc:
             wx.MessageBox(str(exc), title, wx.OK | wx.ICON_ERROR, self)
 

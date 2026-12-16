@@ -121,7 +121,7 @@ jobs:
           - major: 9
             image: ghcr.io/inti-cmnb/kicad9_auto_full@sha256:4d47f3b808e018d0a45afa597b4ffcd2586128bfa9801e5ebedd64cc45758092
           - major: 10
-            image: ghcr.io/inti-cmnb/kicad10_auto_full@sha256:7b720dc99b2775e4f4133f06887cf9a53c85a8403438d6684ecf0916d124f52a
+            image: ghcr.io/inti-cmnb/kicad_auto_full@sha256:7b720dc99b2775e4f4133f06887cf9a53c85a8403438d6684ecf0916d124f52a
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

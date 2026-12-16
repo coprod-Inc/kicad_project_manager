@@ -5,6 +5,7 @@ import argparse
 import csv
 from decimal import Decimal
 import faulthandler
+import json
 from pathlib import Path
 import threading
 import time
@@ -47,11 +48,12 @@ def main():
         project.mkdir()
         (project / 'sample.kicad_pro').write_text('{}')
         (project / 'sample.kicad_pcb').write_text('(kicad_pcb)')
-        (project / 'bom.csv').write_text('Reference,Value,Footprint,Supplier,Supplier Part Number,Alt Supplier 1,Alt Supplier Part Number 1\n'
-                                        'R1,10k,0603,Digikey,ABC-ND,LCSC,C25804\n'
-                                        'R2,10k,0603,LCSC,C25804,,\n'
-                                        'Q1,MOSFET,SO8,,,,\n'
-                                        'TP1,Test_Point,TestPoint:Pad,LCSC,C999,,\n')
+        (project / 'bom.csv').write_text('Reference,Value,Footprint,Supplier,Supplier Part Number,Alt Supplier 1,Alt Supplier Part Number 1,DNP\n'
+                                        'R1,10k,0603,Digikey,ABC-ND,LCSC,C25804,\n'
+                                        'R2,10k,0603,LCSC,C25804,,,\n'
+                                        'Q1,MOSFET,SO8,,,,,\n'
+                                        'R3,10k,0603,LCSC,C321,,,DNP\n'
+                                        'TP1,Test_Point,TestPoint:Pad,LCSC,C999,,,\n')
         save_state(project, {'version': 1, 'boards': 1, 'source': 'bom.csv', 'overrides': {}})
         context = ProjectContext('10.0.7', 'sample', str(project), str(project / 'sample.kicad_pro'),
                                  str(project / 'sample.kicad_pcb'), True, True, False)
@@ -226,6 +228,44 @@ def main():
             wx.CallLater(60, edit)
             panel._edit_price()
 
+        def check_variant_selection():
+            # Exercise the native dropdown without depending on a local KiCad CLI.
+            assert not panel.variant.IsEnabled() and panel.variant.GetStringSelection() == 'Imported CSV'
+            schematic = project / 'sample.kicad_sch'
+            schematic.write_text('(kicad_sch)')
+            saved = project / 'sample.kicad_pro'
+            saved.write_text(json.dumps({'schematic': {'variants': [{'name': 'A'}, {'name': 'Pro 2'}]}}))
+            original = panel.state
+            with patch.object(panel, 'reload_bom') as reload_bom:
+                panel._use_schematic()
+                panel._set_variant_choices(schematic)
+                panel._update_buttons()
+                assert panel.variant.IsEnabled()
+                assert panel.variant.SetStringSelection('Pro 2')
+                event = wx.CommandEvent(wx.EVT_CHOICE.typeId, panel.variant.GetId())
+                event.SetEventObject(panel.variant)
+                panel.variant.GetEventHandler().ProcessEvent(event)
+                assert reload_bom.call_count == 2
+                assert load_state(project)['assembly_variant'] == 'Pro 2'
+                assert panel.state['overrides'] == original['overrides']
+                assert panel.state['jlc_excluded'] == original['jlc_excluded']
+                panel._set_variant_choices(schematic)
+                assert panel._active_variant == 'Pro 2'
+                with patch('project_manager.bom_ui.prepare') as prepare, \
+                        patch('project_manager.bom_ui.wx.MessageBox', return_value=wx.NO) as confirm:
+                    package = prepare.return_value
+                    package.previous = {}
+                    package.variant_difference.return_value = 'Only in CI (1)  R7'
+                    panel._prepare_jlcpcb()
+                    assert 'Pro 2' in confirm.call_args.args[0] and 'R7' in confirm.call_args.args[0]
+                    package.save.assert_not_called()
+            saved.write_text('{}')
+            panel.reload_bom()
+            assert not panel.parts and not panel.export_button.IsEnabled()
+            assert panel.component_count.GetLabel() == 'Components / board —'
+            assert 'was removed' in panel.status.GetLabel() and panel.variant.IsEnabled()
+            save_state(project, original)
+
         def check():
             nonlocal phase
             try:
@@ -239,6 +279,7 @@ def main():
                     phase = 1
                 elif phase == 1:
                     assert len(panel.parts) == 2
+                    assert '3 assembled  ·  4 incl. DNP' in panel.component_count.GetLabel()
                     if 'C25804' not in panel.supplies:
                         wx.CallLater(80, check)
                         return
@@ -248,6 +289,8 @@ def main():
                     count = len(requests)
                     panel.boards.SetValue(5)
                     panel._quantity_changed()
+                    assert '3 assembled  ·  4 incl. DNP' in panel.component_count.GetLabel()
+                    assert 'C321' not in requests, 'DNP part was priced'
                     assert len(requests) == count, 'Quantity change made a network request'
                     assert cell(0, COLUMN_INDEX['unit_price']) == '0.005000'
                     assert cell(0, COLUMN_INDEX['library_type']) == 'Basic'
@@ -302,6 +345,7 @@ def main():
                     panel.reload_bom()
                     phase = 11
                 elif phase == 11:
+                    assert '3 assembled  ·  4 incl. DNP' in panel.component_count.GetLabel()
                     check_exclusion_column_width()
                     assert row_excluded(row_for(panel.parts[1])), 'BOM reload lost the exclusion'
                     assert not row_excluded(row_for(panel.parts[0]))
@@ -363,6 +407,7 @@ def main():
                     assert 'Synthetic' in panel.errors['C25804']
                     assert panel.supplies['C25804'].stock == 5, 'Failure discarded last known stock'
                     assert 'USD 6.55' in panel.total.GetLabel()
+                    check_variant_selection()
                     generation = panel._generation
                     # A result delivered after a context change cannot populate the new project.
                     panel.set_context(None)

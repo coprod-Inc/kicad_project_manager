@@ -7,7 +7,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from project_manager.bom import BomError, BomPart, PriceTier, Supply, calculate, jlc_bom_csv, load_bom, natural_key, read_csv, sorted_indices
+from project_manager.bom import (BomError, BomPart, PriceTier, Supply, calculate, jlc_bom_csv,
+                                 load_bom, load_population, natural_key, read_csv, read_population,
+                                 schematic_variants, sorted_indices)
 from project_manager.bom_jlc import DETAIL_URL, fetch_supply, parse_supply
 from project_manager.bom_store import SupplyCache, load_state, save_state
 
@@ -75,6 +77,32 @@ class BomTests(unittest.TestCase):
                 part = read_csv(text)[0]
                 self.assertEqual(part.code, '')
                 self.assertTrue(part.warning)
+
+    def test_population_counts_individual_components_before_pricing_and_export(self):
+        pop = read_population('Reference,Quantity,Value,Footprint,LCSC,DNP,EXCLUDE_FROM_BOM\n'
+                              '"R1,R2",2,10k,0603,C123,,\nR3,1,10k,0603,C123,,\n'
+                              '"R4,R5,TP1",3,10k,0603,C123,DNP,\n'
+                              'U1,1,IC,SO8,,,\nU2,1,IC,SO8,,yes,1\nTP2,1,Pad,,,yes,\n')
+        self.assertEqual((pop.assembled, pop.including_dnp), (4, 6))
+        self.assertEqual(len(pop.parts), 2)
+        self.assertEqual(sum(line.required for line in calculate(pop.parts, 10, {}, {})), 40)
+        self.assertNotIn('R4', jlc_bom_csv(pop.parts))
+        self.assertEqual((pop.assembled, pop.including_dnp), (4, 6))
+
+    def test_zero_fitted_quantity_counts_explicit_dnp_positions(self):
+        csv = 'Refs,Qty,DNP\nR1,1,\n"R2,R3,TP1",0,DNP\n'
+        pop = read_population(csv)
+        self.assertEqual((pop.assembled, pop.including_dnp), (1, 3))
+        self.assertEqual(read_csv(csv)[0].references, ('R1',))
+        with self.assertRaises(BomError):
+            read_population('Refs,Qty,DNP\nR1,0,\n')
+
+    def test_csv_unknown_zero_and_all_dnp(self):
+        self.assertIsNone(read_population('Refs,Qty\nR1-R4,4\n').including_dnp)
+        self.assertEqual(read_population('Refs,DNP\nC1,\n').including_dnp, 1)
+        pop = read_population('Refs,Qty,Do Not Populate\nR1-R4,4,yes\n')
+        self.assertEqual((pop.assembled, pop.including_dnp), (0, 4))
+        self.assertFalse(pop.parts)
 
     def test_jlc_export_has_exact_headers_and_individual_per_board_designators(self):
         parts = read_csv('Reference,Value,Footprint,LCSC,DNP,EXCLUDE_FROM_BOM\n'
@@ -180,7 +208,8 @@ class BomTests(unittest.TestCase):
             before = source.read_bytes()
 
             def export(arguments, **kwargs):
-                self.assertIn('--exclude-dnp', arguments)
+                self.assertNotIn('--variant', arguments)
+                self.assertNotIn('--exclude-dnp', arguments)
                 self.assertIn('Reference,Value,Footprint,QUANTITY,DNP,EXCLUDE_FROM_BOM,*', arguments)
                 Path(arguments[arguments.index('--output') + 1]).write_text(
                     'Reference,Value,Footprint,Supplier,Supplier Part Number\nU1,IC,SO8,LCSC,C123\n')
@@ -191,6 +220,99 @@ class BomTests(unittest.TestCase):
                  patch('project_manager.bom.subprocess.run', side_effect=export):
                 self.assertEqual(load_bom(source)[0].code, 'C123')
             self.assertEqual(source.read_bytes(), before)
+
+    def test_variant_discovery_and_exact_cli_selection(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'board.kicad_sch'
+            project = source.with_suffix('.kicad_pro')
+            self.assertEqual(schematic_variants(source), [])
+            project.write_text('{}')
+            self.assertEqual(schematic_variants(source), [])
+            project.write_text(json.dumps({'schematic': {'variants': [
+                {'name': 'Basic'}, {'name': 'Pro edition', 'description': 'Optional parts'}]}}))
+            self.assertEqual(schematic_variants(source), ['Basic', 'Pro edition'])
+            self.assertEqual(schematic_variants(source.with_suffix('.csv')), [])
+
+            def export(args, **kwargs):
+                self.assertEqual(args[args.index('--variant') + 1], 'Pro edition')
+                self.assertNotIn('--exclude-dnp', args)
+                Path(args[args.index('--output') + 1]).write_text(
+                    'Reference,Value,LCSC,DNP\nU1,IC,C123,\nU2,IC,C123,DNP\n')
+                from subprocess import CompletedProcess
+                return CompletedProcess(args, 0)
+
+            with patch('project_manager.bom.kicad_cli', return_value='kicad-cli'), \
+                    patch('project_manager.bom.subprocess.run', side_effect=export) as run:
+                population = load_population(source, 'Pro edition')
+                self.assertEqual(population.parts[0].references, ('U1',))
+                self.assertEqual((population.assembled, population.including_dnp), (1, 2))
+                with self.assertRaisesRegex(BomError, 'unavailable'):
+                    load_bom(source, 'Removed')
+                with self.assertRaisesRegex(BomError, 'unavailable'):
+                    load_bom(source.with_suffix('.csv'), 'Basic')
+                run.assert_called_once()
+
+    def test_variant_export_failure_never_loads_default_population(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'board.kicad_sch'
+            source.with_suffix('.kicad_pro').write_text('{"schematic":{"variants":[{"name":"A"}]}}')
+            with patch('project_manager.bom.kicad_cli', return_value='kicad-cli'), \
+                    patch('project_manager.bom.subprocess.run') as run:
+                run.return_value.returncode = 1
+                with self.assertRaisesRegex(BomError, 'variant "A"'):
+                    load_bom(source, 'A')
+                run.assert_called_once()
+
+    def test_reject_ambiguous_variant_names(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / 'board.kicad_sch'
+            for items in (None, [{}], ['Wrong'], [{'name': 1}], [{'name': ' '}],
+                          [{'name': 'A'}, {'name': 'A'}]):
+                with self.subTest(items=items), self.assertRaises(BomError):
+                    source.with_suffix('.kicad_pro').write_text(json.dumps({'schematic': {'variants': items}}))
+                    schematic_variants(source)
+
+    def test_paid_inventory_uses_remaining_quantity_for_tier_and_moq(self):
+        part = read_csv('Reference,Value,LCSC\nR1,10k,C25804\n')[0]
+        data = response()
+        data['data']['minPurchaseNum'] = 4
+        supply = {part.code: parse_supply(part.code, data)}
+        price = {'paid': '5', 'quantity': 10, 'on_hand': 8}
+        # Two new units use the four-piece tier. Surplus never enters fitted cost.
+        line = calculate([part], 10, supply, {part.key: price})[0]
+        self.assertEqual((line.required, line.purchase, line.held), (10, 4, 8))
+        self.assertEqual(line.total, Decimal('4.0044'))
+        self.assertEqual(line.unit_price, Decimal('0.40044'))
+        self.assertEqual(price['on_hand'], 8)
+        self.assertEqual(calculate([part], 10, supply, {part.key: dict(price, on_hand=0)})[0].total,
+                         Decimal('0.01750'))
+
+    def test_paid_inventory_full_and_partial_without_price(self):
+        part = read_csv('Reference,Value,LCSC\nU1,IC,C123\n')[0]
+        overrides = {part.key: {'paid': '13', 'quantity': 10, 'on_hand': 10}}
+        line = calculate([part], 10, {}, overrides)[0]
+        self.assertEqual((line.held, line.purchase, line.total), (10, 0, Decimal('13')))
+        partial = calculate([part], 11, {}, overrides)[0]
+        self.assertIsNone(partial.total)
+        self.assertIsNone(partial.unit_price)
+        self.assertEqual(partial.purchase, 1)
+
+    def test_inventory_and_variant_state_round_trip_and_validation(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = dict(load_state(root), boards=10, assembly_variant='BASIC')
+            price = {'paid': '1.21', 'quantity': 10, 'on_hand': 0, 'currency': 'USD'}
+            state['overrides']['jlc:C123'] = price
+            save_state(root, state)
+            self.assertEqual(load_state(root), state)
+            save_state(root, dict(state, assembly_variant=['bad']))
+            with self.assertRaises(BomError):
+                load_state(root)
+            for count in (-1, None, 0.5, 'oops', True):
+                price['on_hand'] = count
+                save_state(root, state)
+                with self.assertRaises(BomError):
+                    load_state(root)
 
     def test_jlc_csv_and_schematic_aliases_aggregate_before_tier_selection(self):
         csv = ('Designator,Value,Footprint,Quantity,LCSC Part #,DNP\n'

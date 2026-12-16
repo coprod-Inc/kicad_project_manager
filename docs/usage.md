@@ -35,11 +35,33 @@ If the editor API cannot initialize it, Activity explains how to add `REVIEWER`
 ## BOM and stock
 
 Open **BOM & Stock** to price the saved schematic. Save schematic edits first;
-unsaved editor changes are not included. **Reload BOM** reruns KiCad's BOM export,
-excluding DNP parts, excluded components and test points. `TP` references followed
+unsaved editor changes are not included. **Reload BOM** reruns KiCad's BOM export.
+The summary shows the number of components **assembled** on one board and the
+total **incl. DNP** for the selected variant. Both count individual components,
+regardless of board quantity, stock, pricing or **Exclude JLC**. DNP positions
+only contribute to the second count. A CSV without a DNP column shows a dash
+for that total. Both counts omit parts excluded from the BOM and test points.
+`TP` references followed
 by a number and components with TestPoint/TestPad values or footprints are omitted
 from imports, costing, stock lookups and assembly export. Mixed grouped CSV rows
 retain their other components and adjust quantities accordingly.
+
+For a KiCad 10 project, choose **Assembly variant** and enter the number of
+**Boards**. The list follows the saved project's schematic variants. Each
+choice reloads the saved schematic with that variant, including its population
+and field overrides. **KiCad default** leaves the selection to the CLI and works
+with older projects. If a variant disappears, select another one to resume.
+CSV imports have a fixed population and disable the selector. **Use saved
+schematic** restores the project selection.
+
+**Export JLCPCB BOM…** exports the selected population for one board and
+suggests a filename containing the variant. **Prepare JLCPCB files…** uses
+the committed CI outputs independently. Check which variant KiBot built
+before sending a package for assembly. When a variant is selected, the plugin
+compares coded placements after JLC exclusions and warns about differences in
+designators or LCSC part numbers before writing files. This check does not
+verify placement coordinates, footprints or rotations against the schematic.
+
 LCSC detection runs separately for every component; no project-wide column
 selection is needed. Dedicated fields such as
 `LCSC`, `LCSC Part #`, and `JLCPCB Part Number` are recognized, along with
@@ -127,7 +149,18 @@ amount or quantity. Clearing **Total paid** on an existing override and choosing
 **Save** also restores supplier pricing. Parts without a supplier number return
 to an unpriced state when their manual override is cleared.
 
-Manual prices, JLCPCB export exclusions, board quantity and BOM source live in
+**On hand** is optional. Leave it empty to use the paid rate for every unit.
+Enter a count to use the paid rate only up to that count and price the rest
+from JLCPCB. Zero uses supplier pricing. The **Needed / buy** column shows the
+remaining purchase including minimum quantities. **USD / pc** is the blended
+rate. For example, ten units held at $1 each and ten new units at $1.20 each
+give $22 fitted cost for twenty units. Missing prices for a shortfall leave
+the estimate incomplete. Calculations never deduct stock. Two separate
+estimates each start with the same inventory, so combine demand before
+planning a shared order.
+
+Manual prices, on-hand counts, assembly variant, JLCPCB export exclusions,
+board quantity and BOM source live in
 the project's `kpm-bom.json`; keep that file with the project to carry these
 choices between machines.
 
@@ -137,12 +170,13 @@ applies **Exclude JLC** and leaves out components with no LCSC assignment.
 It groups the BOM by value, footprint and selected part number and copies
 matching placement rows with the geometry KiBot supplied. The prepared CSVs
 and their manifest are written beside the Gerber ZIP and can be committed.
+The status checks the prepared BOM and CPL against their recorded checksums
+as well as checking the original CI files.
 Their filename date and short SHA identify the CI output commit. Commit the
 prepared files used for an order to retain them in Git before re-preparing.
 Overrides use a supplier part number or a value/footprint/manufacturer identity,
 so ordinary reference reannotation preserves them. Changing the part identity
-requires setting a new price. A paid-price entry is a planning price, not a count
-of remaining owned inventory. Settings that cannot be read are reported and never
+requires setting a new price. Settings that cannot be read are reported and never
 silently reset. Disposable supplier data lives separately in `bom-cache/` under
 the plugin's per-user data directory. Deleting that cache preserves manual prices.
 

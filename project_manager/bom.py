@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import shutil
@@ -47,6 +48,13 @@ def positive_integer(value: object) -> int:
     return int(number)
 
 
+def on_hand_quantity(value: object) -> int:
+    number = amount(value)
+    if number != number.to_integral_value():
+        raise BomError('On-hand quantity must be a whole number.')
+    return int(number)
+
+
 @dataclass(frozen=True)
 class AssemblyRow:
     references: tuple[str, ...]
@@ -66,6 +74,26 @@ class BomPart:
     warning: str = ''
     code_fields: tuple[str, ...] = ()
     assembly_rows: tuple[AssemblyRow, ...] = ()
+
+
+@dataclass(frozen=True)
+class BomPopulation:
+    """One board's populated purchasing groups and any known unfilled positions."""
+    parts: list[BomPart]
+    dnp: int | None
+
+    @property
+    def assembled(self) -> int:
+        return sum(part.quantity for part in self.parts)
+
+    @property
+    def including_dnp(self) -> int | None:
+        return None if self.dnp is None else self.assembled + self.dnp
+
+    def populated_parts(self) -> list[BomPart]:
+        if not self.parts:
+            raise BomError('No populated BOM components remain after excluding DNP parts, excluded parts and test points.')
+        return self.parts
 
 
 @dataclass(frozen=True)
@@ -98,6 +126,7 @@ class CostLine:
     unit_price: Decimal | None
     total: Decimal | None
     source: str
+    held: int = 0
 
 
 def natural_key(value: str) -> tuple:
@@ -122,15 +151,30 @@ def calculate(parts: list[BomPart], boards: int, supplies: dict[str, Supply],
         required = part.quantity * boards
         supply = supplies.get(part.code)
         override = overrides.get(part.key)
-        purchase = required if override or not supply else max(required, supply.minimum_order)
-        if override:
+        # A historical price without an inventory count keeps the original
+        # unlimited planning-price semantics. An explicit zero is different.
+        if override and 'on_hand' not in override:
             price = amount(override['paid']) / positive_integer(override['quantity'])
             source = 'Manual' + (': ' + str(override.get('seller', '')) if override.get('seller') else '')
-        else:
-            price = supply.unit_price(purchase) if supply else None
-            source = 'JLCPCB' if supply else ('Not fetched' if part.code else 'No part number')
+            lines.append(CostLine(part, required, required, supply.stock if supply else None,
+                                  price, price * required, source))
+            continue
+        held = min(required, on_hand_quantity(override['on_hand'])) if override else 0
+        missing = required - held
+        purchase = max(missing, supply.minimum_order) if missing and supply else missing
+        price = supply.unit_price(purchase) if purchase and supply else None
+        source = 'JLCPCB' if supply else ('Not fetched' if part.code else 'No part number')
+        total = price * missing if price is not None else None
+        if held:
+            paid = amount(override['paid']) * held / positive_integer(override['quantity'])
+            if missing == 0:
+                total, source = paid, 'Paid stock'
+            else:
+                total = paid + total if total is not None else None
+                source = 'Paid + ' + source
+            price = total / required if total is not None else None
         lines.append(CostLine(part, required, purchase, supply.stock if supply else None,
-                              price, price * required if price is not None else None, source))
+                              price, total, source, held))
     return lines
 
 
@@ -202,6 +246,10 @@ def _is_test_point(reference: str, value: str, footprint: str) -> bool:
 
 
 def read_csv(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> list[BomPart]:
+    return read_population(text, ignore_supplier_fields=ignore_supplier_fields).populated_parts()
+
+
+def read_population(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> BomPopulation:
     """Accept KiCad CLI, JLCPCB, and ordinary grouped BOMs without rewriting them."""
     text = text.lstrip('\ufeff')
     try:
@@ -228,13 +276,15 @@ def read_csv(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> list[B
         raise BomError('The CSV needs a Reference, Refs, or Designator column.')
     groups = {}
     seen = set()
+    dnp_count = 0
+    has_dnp = 'dnp' in names or 'donotpopulate' in names
+    flags = ('1', 'true', 'yes', 'y', 'dnp', 'excluded')
     for number, row in enumerate(reader, 2):
         if None in row:
             raise BomError(f'BOM row {number} has more values than column names.')
         if all(not str(value or '').strip() for value in row.values()):
             continue
-        if any(get(row, name).lower() in ('1', 'true', 'yes', 'y', 'dnp', 'excluded')
-               for name in ('dnp', 'donotpopulate', 'excludefrombom')):
+        if get(row, 'excludefrombom').lower() in flags:
             continue
         # A CSV containing both columns must use Value, even when it is blank.
         value = get(row, 'value') if 'value' in names else get(row, 'comment')
@@ -246,7 +296,11 @@ def read_csv(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> list[B
         if not refs or any(ref in seen for ref in refs) or len(set(refs)) != len(refs):
             raise BomError(f'BOM row {number} has missing or duplicate references.')
         seen.update(refs)
+        dnp = any(get(row, name).lower() in flags for name in ('dnp', 'donotpopulate'))
         raw_qty = get(row, 'quantity', 'qty', 'quantityperpcb')
+        # Some CSVs give fitted quantity (zero) for unpopulated positions.
+        if dnp and raw_qty and amount(raw_qty) == 0:
+            raw_qty = ''
         if not raw_qty and any('-' in ref for ref in refs):
             raise BomError(f'BOM row {number} uses reference ranges; add a Quantity column.')
         quantity = positive_integer(raw_qty) if raw_qty else len(refs)
@@ -254,6 +308,9 @@ def read_csv(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> list[B
             if quantity != len(original_refs):
                 raise BomError(f'BOM row {number} cannot exclude test points: Quantity must match the individual reference count.')
             quantity = len(refs)
+        if dnp:
+            dnp_count += quantity
+            continue
         code, warning, code_fields = detect_lcsc(row, supplier_headers)
         manufacturer = get(row, 'manufacturer', 'manufacturername')
         mpn = get(row, 'mpn', 'manufacturerpartnumber', 'mfrpart')
@@ -269,9 +326,9 @@ def read_csv(text: str, *, ignore_supplier_fields: Iterable[str] = ()) -> list[B
                                   old.assembly_rows + (assembly,))
         else:
             groups[key] = BomPart(key, refs, value, footprint, code, quantity, warning, code_fields, (assembly,))
-    if not groups:
+    if not groups and not dnp_count:
         raise BomError('No populated BOM components remain after excluding DNP parts, excluded parts and test points.')
-    return list(groups.values())
+    return BomPopulation(list(groups.values()), dnp_count if has_dnp else None)
 
 
 def jlc_bom_csv(parts: list[BomPart], excluded_keys: Iterable[str] = ()) -> str:
@@ -331,19 +388,50 @@ def kicad_cli() -> str:
     raise BomError('kicad-cli was not found. Add KiCad’s bin directory to PATH or import a BOM CSV.')
 
 
-def load_bom(source: Path) -> list[BomPart]:
+def schematic_variants(source: Path) -> list[str]:
+    """Read saved assembly names in KiCad order. Older projects have none."""
     if source.suffix.lower() != '.kicad_sch':
-        return read_csv(source.read_text('utf-8-sig'))
+        return []
+    project = source.with_suffix('.kicad_pro')
+    try:
+        data = json.loads(project.read_text('utf-8-sig'))
+        variants = data.get('schematic', {}).get('variants', [])
+        if not isinstance(variants, list):
+            raise ValueError
+        names = [item['name'] for item in variants]
+        if any(not isinstance(name, str) or not name.strip() or '\x00' in name for name in names):
+            raise ValueError
+        if len(set(names)) != len(names):
+            raise ValueError
+        return names
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
+        raise BomError(f'Cannot read assembly variants from {project.name}. Check the saved project and reload.') from exc
+
+
+def load_bom(source: Path, variant: str = '') -> list[BomPart]:
+    return load_population(source, variant).populated_parts()
+
+
+def load_population(source: Path, variant: str = '') -> BomPopulation:
+    if variant and variant not in schematic_variants(source):
+        raise BomError(f'Assembly variant "{variant}" is unavailable. Select another variant and reload.')
+    if source.suffix.lower() != '.kicad_sch':
+        return read_population(source.read_text('utf-8-sig'))
     with tempfile.TemporaryDirectory(prefix='kpm-bom-') as folder:
         output = Path(folder) / 'bom.csv'
         try:
             result = subprocess.run([
                 kicad_cli(), 'sch', 'export', 'bom', '--fields',
                 'Reference,Value,Footprint,QUANTITY,DNP,EXCLUDE_FROM_BOM,*',
-                '--exclude-dnp', '--ref-range-delimiter', '', '--output', str(output), str(source),
+                *(['--variant', variant] if variant else []),
+                '--ref-range-delimiter', '', '--output', str(output), str(source),
             ], capture_output=True, text=True, timeout=60)
         except subprocess.TimeoutExpired:
             raise BomError('KiCad BOM export timed out. Try importing a BOM CSV.') from None
         if result.returncode or not output.is_file():
+            if variant:
+                raise BomError(f'KiCad could not export variant "{variant}". Check the saved project and use KiCad 10 or later.')
             raise BomError('KiCad could not export this saved schematic. Save it in KiCad or import a BOM CSV.')
-        return read_csv(output.read_text('utf-8-sig'))
+        return read_population(output.read_text('utf-8-sig'))

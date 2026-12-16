@@ -1,3 +1,13 @@
+KiCad Project Manager v1.4.1
+
+- Choose a saved KiCad 10 assembly variant for pricing and per-board BOM
+  export. See the fitted count and total including DNP positions side by side.
+- Enter optional on-hand quantities alongside paid prices. The estimate uses
+  paid stock first and prices the remaining demand at JLCPCB quantity tiers.
+  Estimates leave inventory unchanged.
+- Warn before preparing CI assembly files when their coded placements differ
+  from the selected variant. Flag missing or edited prepared BOM and CPL files.
+
 KiCad Project Manager v1.4.0
 
 - Prepare a matched JLCPCB BOM and CPL from the committed CI Gerber ZIP,

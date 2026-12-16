@@ -16,7 +16,7 @@ rules and PCB stackups. Use your own compatible templates and standards folders.
 
 For automatic updates, add the `repository.json` URL shown on the maintainer's
 published download page in **Plugin and Content Manager → Manage…**.
-Version **1.4.0** is the current stable release for KiCad 9 and 10. When upgrading from a
+Version **1.4.1** is the current stable release for KiCad 9 and 10. When upgrading from a
 previous package identity, uninstall that copy first; the package ID is
 `org.kicadprojectmanager.plugin`. Unlink source installations before installing
 the PCM package. For manual clone/symlink setup, see [development installation](docs/development.md#development-installation).
@@ -30,7 +30,7 @@ the PCM package. For manual clone/symlink setup, see [development installation](
 | **Design Rules** | Select a rule profile, compare constraints and custom rules, then apply. |
 | **Stackup** | Compare saved and proposed constructions, adjust appearance, apply a preset or save an unmatched saved construction as a new preset. |
 | **Checklist** | Record generic PCB review checks, names, comments and dates locally; optionally record a completed review of saved design files. No Git or standards source is required. |
-| **BOM & Stock** | Automatically detect LCSC supplier fields, monitor JLCPCB prices/stock, save paid prices, and export an assembly BOM CSV. |
+| **BOM & Stock** | Select a KiCad 10 variant, check per-board counts, combine paid inventory with JLCPCB pricing, monitor shortages and export assembly files. |
 
 Tick **Exclude JLC** in the last BOM column to omit an item from the JLCPCB
 assembly export. The project remembers these choices.

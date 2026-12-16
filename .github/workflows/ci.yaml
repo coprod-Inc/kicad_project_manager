@@ -77,8 +77,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p .dev/schemas
-          curl --fail --location --retry 3 https://go.kicad.org/api/schemas/v1 -o .dev/schemas/api.v1.schema.json
-          curl --fail --location --retry 3 https://go.kicad.org/pcm/schemas/v1 -o .dev/schemas/pcm.v1.schema.json
+          # Allow time for transient DNS failures on hosted runners to clear.
+          for schema in api pcm; do
+            curl --fail --location --connect-timeout 15 --max-time 45 --retry 5 --retry-delay 15 \
+              "https://go.kicad.org/${schema}/schemas/v1" -o ".dev/schemas/${schema}.v1.schema.json"
+          done
       - run: python -m scripts.validate_package --schemas .dev/schemas
   gui:
     runs-on: ubuntu-latest
